@@ -56,6 +56,10 @@ main{flex:1;min-height:0;display:grid;grid-template-columns:372px minmax(0,1fr)}
 .loading{margin-top:12px;font-size:14px;color:var(--soft)}
 .bar{height:6px;border-radius:3px;background:#dfe5e3;overflow:hidden;margin-top:6px}
 .bar i{display:block;height:100%;width:0;background:var(--green)}
+.missing{margin-top:12px;padding:12px 14px;border-radius:12px;background:var(--warn-wash);font-size:14px}
+.missing b{color:var(--warn);display:block}
+.missing ul{margin:6px 0 10px;padding-left:18px;max-height:180px;overflow-y:auto;overflow-wrap:anywhere}
+.missing .acts{display:flex;gap:8px}
 .cards{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:12px}
 .card{display:grid;grid-template-columns:84px minmax(0,1fr);gap:12px;padding:10px;border:1px solid var(--line);border-radius:12px}
 .card .thumb{width:84px;height:84px;padding:0;border:0;border-radius:8px;background:#e9edec;display:grid;place-items:center;overflow:hidden}
@@ -278,10 +282,11 @@ textarea.num{height:auto;min-height:76px;padding:10px 12px;resize:vertical;margi
 <main>
   <aside class="settings" aria-label="Settings">
     <section>
-      <h2>Photos</h2>
-      <button class="drop" data-do="browse"><svg class="ic"><use href="#i-add"/></svg><b>Add photos</b><span>Drag and drop here, or click to browse. JPG, PNG or WebP.</span></button>
-      <input type="file" id="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      <h2 id="photosHead">Photos</h2>
+      <button class="drop" data-do="browse"><svg class="ic"><use href="#i-add"/></svg><b>Add photos</b><span>Drag and drop here, or click to browse. JPG, PNG, WebP or Sony ARW.</span></button>
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp,image/x-sony-arw,.arw" multiple hidden>
       <div class="loading" id="loading" hidden role="status"><span id="loadText"></span><div class="bar"><i id="loadBar"></i></div></div>
+      <div class="missing" id="missing" hidden role="alert"></div>
       <ul class="cards" id="cards"></ul>
     </section>
     <section>
@@ -635,42 +640,130 @@ async function decodeFile(file) {
 }
 const toBlob = (c, type, q) => new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error("The browser ran out of memory")), type, q));
 
-let loadQueue = [], loadingNow = false, loadDone = 0, loadTotal = 0;
+/* Sony ARW (RAW) files: browsers cannot develop RAW data, but the camera also stores finished
+   JPGs in the file. This finds the largest one. Only the needed parts of the file are read. */
+async function jpegFromArw(file) {
+  const read = async (at, len) => new DataView(await file.slice(at, at + len).arrayBuffer());
+  const head = await read(0, 8), order = head.getUint16(0), le = order === 0x4949;
+  if ((!le && order !== 0x4D4D) || head.getUint16(2, le) !== 42) throw new Error("not an ARW file");
+  const queue = [head.getUint32(4, le)], done = new Set(), found = [];
+  let rotation = 0;
+  while (queue.length && done.size < 24) {
+    const at = queue.shift(); if (!at || done.has(at) || at + 2 > file.size) continue;
+    done.add(at);
+    const n = (await read(at, 2)).getUint16(0, le), d = await read(at + 2, n * 12 + 4);
+    let start = 0, size = 0;
+    for (let i = 0; i < n && i * 12 + 12 <= d.byteLength; i++) {
+      const o = i * 12, tag = d.getUint16(o, le), count = d.getUint32(o + 4, le), value = d.getUint32(o + 8, le);
+      if (tag === 0x0112 && !rotation) rotation = d.getUint16(o + 8, le);
+      if (tag === 0x0201) start = value;
+      if (tag === 0x0202) size = value;
+      if (tag === 0x014A) {
+        if (count === 1) queue.push(value);
+        else { const l = await read(value, Math.min(count, 8) * 4); for (let k = 0; k + 4 <= l.byteLength; k += 4) queue.push(l.getUint32(k, le)); }
+      }
+    }
+    if (n * 12 + 4 <= d.byteLength) queue.push(d.getUint32(n * 12, le));
+    if (start && size && start + size <= file.size) { const j = await inspectJpeg(file.slice(start, start + size)); if (j) found.push(j); }
+  }
+  const best = found.sort((a, b) => b.w * b.h - a.w * a.h)[0];
+  if (!best) throw new Error("no JPG inside this ARW file");
+  // The stored JPG often lacks the rotation, so copy it over from the RAW file.
+  const turned = best.rotation > 1 || (rotation >= 5 && best.h > best.w);
+  const parts = turned || !(rotation > 1 && rotation <= 8) ? [best.blob] : [
+    new Uint8Array([0xFF, 0xD8, 0xFF, 0xE1, 0, 34, 69, 120, 105, 102, 0, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, rotation, 0, 0, 0, 0, 0, 0]),
+    ...best.withoutExif];
+  return new File(parts, file.name, { type: "image/jpeg" });
+}
+// Reads a JPG's header: its size, its rotation, and where its EXIF block sits.
+async function inspectJpeg(blob) {
+  const v = new DataView(await blob.slice(0, 400000).arrayBuffer());
+  if (v.byteLength < 4 || v.getUint16(0) !== 0xFFD8) return null;
+  let at = 2, from = 2, rotation = 0; const keep = [];
+  while (at + 9 < v.byteLength) {
+    if (v.getUint8(at) !== 0xFF) return null;
+    const m = v.getUint8(at + 1); if (m === 0xFF) { at++; continue; }
+    const len = v.getUint16(at + 2);
+    if (m === 0xC0 || m === 0xC1 || m === 0xC2) return { blob, h: v.getUint16(at + 5), w: v.getUint16(at + 7), rotation, withoutExif: [...keep, blob.slice(from)] };
+    if (m >= 0xC3 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return null;   // lossless RAW data, not a picture
+    if (m === 0xDA || m === 0xD9 || len < 2) return null;
+    if (m === 0xE1 && len > 16 && v.getUint32(at + 4) === 0x45786966) {
+      try {
+        const t = at + 10, e = v.getUint16(t) === 0x4949, d = t + v.getUint32(t + 4, e), n = v.getUint16(d, e);
+        for (let i = 0; i < n; i++) if (v.getUint16(d + 2 + i * 12, e) === 0x0112) rotation = v.getUint16(d + 10 + i * 12, e);
+      } catch (_) { /* damaged EXIF, ignore it */ }
+      keep.push(blob.slice(from, at)); from = at + 2 + len;
+    }
+    at += 2 + len;
+  }
+  return null;
+}
+
+let loadQueue = [], loadingNow = false, loadDone = 0, loadTotal = 0, loadAdded = 0, missing = [];
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const isHeic = f => /hei[cf]/i.test(f.type) || /\.hei[cf]$/i.test(f.name);
+const looksLikeImage = f => /^image\//.test(f.type) || /\.(jpe?g|jfif|png|webp|hei[cf]|avif|gif|bmp|arw)$/i.test(f.name);
+const isArw = f => /\.arw$/i.test(f.name) || /sony-arw/i.test(f.type);
 function addFiles(list) {
-  const good = [...list].filter(f => /^image\/(jpeg|png|webp)$/.test(f.type) || (!f.type && /\.(jpe?g|png|webp)$/i.test(f.name)));
-  const bad = list.length - good.length;
-  if (bad) toast(`${bad} file${bad > 1 ? "s were" : " was"} skipped. Use JPG, PNG or WebP photos.`);
-  loadQueue.push(...good); loadTotal += good.length;
-  if (!loadingNow && good.length) runQueue();
+  const files = [...list]; if (!files.length) return;
+  if (!loadingNow) { missing = []; showMissing(); }
+  for (const f of files) if (looksLikeImage(f)) loadQueue.push(f); else missing.push({ file: f, why: "not a photo" });
+  loadTotal += files.length;
+  loadDone += files.filter(f => !looksLikeImage(f)).length;
+  if (!loadingNow) runQueue();
+}
+async function openPhoto(file) {
+  if (isArw(file)) file = await jpegFromArw(file);
+  const d = await decodeFile(file);
+  let c;
+  try {
+    if (!d.w || !d.h) throw new Error("empty image");
+    const k = Math.min(1, PROXY_SIDE / Math.max(d.w, d.h));
+    c = newCanvas(Math.round(d.w * k), Math.round(d.h * k));
+    const x = c.getContext("2d");
+    x.imageSmoothingQuality = "high"; x.drawImage(d.src, 0, 0, c.width, c.height);
+    const { w, h } = d; d.free(); d.free = () => {};
+    const seeThrough = /png|webp|gif|avif/i.test(file.type) || /\.(png|webp|gif|avif)$/i.test(file.name);
+    const url = URL.createObjectURL(await toBlob(c, seeThrough ? "image/png" : "image/jpeg", .93));
+    return { id: nextId++, name: file.name || "Photo", file, w, h, img: await loadImg(url), url, e: newEdits(), ver: 0 };
+  } finally { d.free(); if (c) c.width = c.height = 1; }   // always hand memory back, even after a failure
 }
 async function runQueue() {
   loadingNow = true;
-  const failed = [];
   while (loadQueue.length) {
     const file = loadQueue.shift();
     $("#loading").hidden = false;
     $("#loadText").textContent = `Adding photo ${loadDone + 1} of ${loadTotal}…`;
     $("#loadBar").style.width = (loadDone + .4) / loadTotal * 100 + "%";
-    try {
-      const d = await decodeFile(file);
-      if (!d.w || !d.h) throw new Error("empty image");
-      const k = Math.min(1, PROXY_SIDE / Math.max(d.w, d.h));
-      const c = newCanvas(Math.round(d.w * k), Math.round(d.h * k)), x = c.getContext("2d");
-      x.imageSmoothingQuality = "high"; x.drawImage(d.src, 0, 0, c.width, c.height);
-      const w = d.w, h = d.h; d.free();
-      const jpeg = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name);
-      const url = URL.createObjectURL(await toBlob(c, jpeg ? "image/jpeg" : "image/png", .93));
-      c.width = c.height = 1;
-      const img = await loadImg(url);
-      const p = { id: nextId++, name: file.name || "Photo", file, w, h, img, url, e: newEdits(), ver: 0 };
-      photos.push(p); slots.push(p.id);
-      refresh();
-    } catch (err) { console.error(err); failed.push(file.name); }
+    // A busy phone can fail once and then succeed, so give each photo a few chances.
+    for (let t = 0; ; t++) {
+      try { const p = await openPhoto(file); photos.push(p); slots.push(p.id); loadAdded++; refresh(); break; }
+      catch (err) {
+        if (t < 2) { await wait(t ? 900 : 250); continue; }
+        console.warn("Could not open", file.name, err);
+        missing.push({ file, retry: true, why: isArw(file) ? "this ARW file has no usable JPG inside. Export it as JPG first" : isHeic(file) ? "HEIC photo, which this browser cannot open. Save it as JPG first" : "could not be opened. It may be damaged, still downloading from the cloud, or too large" });
+        break;
+      }
+    }
     loadDone++;
     await pause();
   }
-  loadingNow = false; loadDone = loadTotal = 0; $("#loading").hidden = true;
-  if (failed.length) toast(`Could not open ${failed.length === 1 ? failed[0] : failed.length + " photos"}. The file may be damaged or too large.`);
+  const added = loadAdded, total = loadTotal;
+  loadingNow = false; loadDone = loadTotal = loadAdded = 0; $("#loading").hidden = true;
+  showMissing(added, total);
+  if (added) toast(missing.length ? `${added} of ${total} photos added. See the list of missing photos.` : `${added === 1 ? "1 photo" : `All ${added} photos`} added`);
+}
+// Stays on screen until dismissed, so a photo can never go missing unnoticed.
+function showMissing(added, total) {
+  const box = $("#missing"); box.hidden = !missing.length; box.textContent = ""; if (!missing.length) return;
+  const b = document.createElement("b"), ul = document.createElement("ul"), acts = document.createElement("div"); acts.className = "acts";
+  b.textContent = `${added} of ${total} added. ${missing.length} could not be added:`;
+  missing.forEach(m => { const li = document.createElement("li"); li.textContent = `${m.file.name}: ${m.why}.`; ul.append(li); });
+  const btn = (t, fn) => { const x = document.createElement("button"); x.className = "btn small"; x.textContent = t; x.onclick = fn; acts.append(x); };
+  const again = missing.filter(m => m.retry).map(m => m.file);
+  if (again.length) btn("Try again", () => addFiles(again));
+  btn("Dismiss", () => { missing = []; showMissing(); });
+  box.append(b, ul, acts);
 }
 
 const fileInput = $("#file");
@@ -784,6 +877,7 @@ function pagesOf(L) { const out = []; for (let i = 0; i < slots.length; i += L.n
 function renderAll() {
   const L = layout(), pages = pagesOf(L), any = slots.length > 0;
   renderControls(L); renderCards(L);
+  $("#photosHead").textContent = photos.length ? `Photos (${photos.length})` : "Photos";
   $("#emptyState").hidden = any; $("#status").hidden = !any;
   $$("[data-do=print],[data-do=pdf]").forEach(b => b.disabled = !any);
   $("#stPages").textContent = `${pages.length} page${pages.length === 1 ? "" : "s"}`;
